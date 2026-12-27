@@ -118,6 +118,97 @@ function sendConfig()
 	return {storage.inputSlots,storage.outputSlots,storage.filterInverted,storage.filterType,storage.invertSlots,storage.roundRobin or false,storage.roundRobinSlots or false,storage.leaveOne or false,storage.onlyStack or false}
 end
 
+-- A static item definition is safe to reuse by name. Never run a builder
+-- to guess the properties of an existing item. Unknown limits fall through.
+local function staticLimit(name)
+  local path = root.itemFile(name)
+  if not path then return end
+  local cfg = root.assetJson(path)
+  if not cfg or cfg.itemName ~= name then return end
+  if cfg.builder then return end
+  if cfg.maxStack ~= nil then return cfg.maxStack end
+  return root.assetJson("/items/defaultParameters.config:defaultMaxStack")
+end
+
+local function full(other, limits)
+  local name = other.name
+  if not name or type(other.count) ~= "number" then return false end
+  local limit = other.parameters and other.parameters.maxStack
+  if limit == nil then
+    limit = limits[name]
+    if limit == nil then
+      local ok, n = pcall(staticLimit, name)
+      limit = ok and n or false
+      limits[name] = limit
+    end
+  end
+  return type(limit) == "number" and limit > 0 and limit % 1 == 0 and other.count >= limit
+end
+
+local function slotAccess()
+  local stack, slots = storage.onlyStack, storage.outputSlots
+  if not stack and not (slots and next(slots)) then return world, validOutputSlot end
+
+  local api, valid = world, validOutputSlot
+  local proxy = setmetatable({}, {__index = api})
+  local limits, snapshots = {}, {}
+  local inputs = transferUtil.vars.inContainers or {}
+
+  -- Only Stack Only has to examine empty slots. Keep its snapshot private
+  -- to this call. All other modes consult the current slot for every put.
+  local function read(id, slot)
+    if not stack or inputs[id] then return api.containerItemAt(id, slot) end
+    local items = snapshots[id]
+    if not items then
+      items = api.containerItems(id)
+      if not items then return api.containerItemAt(id, slot) end
+      snapshots[id] = items
+    end
+    return items[slot + 1]
+  end
+  if stack then proxy.containerItemAt = read end
+  function proxy.containerPutItemsAt(id, item, slot)
+    if stack then
+      local snapshot = snapshots[id]
+      local seen = snapshot and snapshot[slot + 1]
+      if seen and seen.name and item.name and seen.name ~= item.name then return item end
+    end
+    -- Check a possible match against live data. Never remember failed
+    -- insertions, and never start a new stack if the target just emptied.
+    local other = api.containerItemAt(id, slot)
+    if stack and not other then
+      snapshots[id] = nil
+      return item
+    end
+    if other and other.name and item.name then
+      if other.name ~= item.name then
+        snapshots[id] = nil
+        return item
+      end
+      if full(other, limits) then return item end
+    end
+    snapshots[id] = nil
+    return api.containerPutItemsAt(id, item, slot)
+  end
+  function proxy.containerTakeNumItemsAt(id, ...)
+    snapshots[id] = nil
+    return api.containerTakeNumItemsAt(id, ...)
+  end
+  function proxy.containerAddItems(id, ...)
+    snapshots[id] = nil
+    return api.containerAddItems(id, ...)
+  end
+
+  -- Cache only the answer of the original FU slot selector, including
+  -- inverted lists. Do not change the order in which the router visits slots.
+  local selected = {}
+  local function isSelected(slot)
+    if selected[slot] == nil then selected[slot] = valid(slot) end
+    return selected[slot]
+  end
+  return proxy, isSelected
+end
+
 function routeItems(dt)
 	if not self.init then return end
 	if transferUtil.disabled then return end
@@ -125,6 +216,9 @@ function routeItems(dt)
 
 	local outputSizeG = util.tableSize(transferUtil.vars.outContainers)
 	if outputSizeG == 0 then return end
+
+	-- Keep the optimized API local to this invocation.
+	local world, validOutputSlot = slotAccess()
 
 	for sourceContainer,sourcePos in pairs(transferUtil.vars.inContainers or {}) do
 		local outputSize = outputSizeG
