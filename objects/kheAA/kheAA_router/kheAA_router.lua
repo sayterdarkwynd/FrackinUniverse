@@ -118,6 +118,147 @@ function sendConfig()
 	return {storage.inputSlots,storage.outputSlots,storage.filterInverted,storage.filterType,storage.invertSlots,storage.roundRobin or false,storage.roundRobinSlots or false,storage.leaveOne or false,storage.onlyStack or false}
 end
 
+-- A static limit is authoritative only without a builder. With a builder
+-- it merely tells us when a read-only check might be worth its cost.
+local function stackRule(name)
+  local path = root.itemFile(name)
+  if not path then return end
+  local cfg = root.assetJson(path)
+  if not cfg or cfg.itemName ~= name then return end
+  local n = cfg.maxStack
+  if n == nil then n = root.assetJson("/items/defaultParameters.config:defaultMaxStack") end
+  if type(n) ~= "number" or n <= 0 or n % 1 ~= 0 then return end
+  return {limit = n, probe = cfg.builder}
+end
+
+local function plain(v)
+  return v.parameters == nil or (type(v.parameters) == "table" and next(v.parameters) == nil)
+end
+
+-- A one-unit fit query considers existing stacks before empty cells.
+-- A result pointing at an occupied cell says nothing about later cells.
+-- Only keep counts of plain stacks that were present during the query.
+local function fullStackCounts(api, id, name)
+  local before = api.containerItems(id)
+  if type(before) ~= "table" then return end
+  local fit = api.containerItemsFitWhere(id, {name=name, count=1, parameters={}})
+  if not fit or type(fit.slots) ~= "table" then return end
+  local first = fit.slots[1]
+  if fit.leftover == 0 then
+    if type(first) ~= "number" or first < 0 or first % 1 ~= 0
+        or first >= api.containerSize(id) or next(fit.slots, 1) then return end
+    if before[first+1] or api.containerItemAt(id, first) then return end
+  elseif fit.leftover ~= 1 or next(fit.slots) ~= nil then
+    return -- Unknown response format.
+  end
+  local counts = {}
+  for k, v in pairs(before) do
+    if v.name == name and plain(v) then counts[k-1] = v.count end
+  end
+  return counts
+end
+
+local function slotAccess()
+  local stack, slots = storage.onlyStack, storage.outputSlots
+  if not stack and not (slots and next(slots)) then return world, validOutputSlot end
+
+  local api, valid = world, validOutputSlot
+  local proxy = setmetatable({}, {__index = api})
+  local rules, snapshots, checked = {}, {}, {}
+  local skipProbe = {}
+  local inputs = transferUtil.vars.inContainers or {}
+
+  local function invalidate(id)
+    snapshots[id], checked[id] = nil, nil
+  end
+
+  local function full(id, slot, item, other)
+    if type(other.count) ~= "number" then return false end
+    local limit = other.parameters and other.parameters.maxStack
+    if limit ~= nil then
+      return type(limit) == "number" and limit > 0 and limit % 1 == 0 and other.count >= limit
+    end
+    local name = other.name
+    local rule = rules[name]
+    if rule == nil then
+      local ok, value = pcall(stackRule, name)
+      rule = ok and value or false
+      rules[name] = rule
+    end
+    if not rule or other.count < rule.limit then return false end
+    if not rule.probe then return true end
+    if skipProbe[id] == name or not api.containerItemsFitWhere
+        or not plain(item) or not plain(other) then return false end
+    local info = checked[id]
+    if not info or info.name ~= name then
+      local ok, counts = pcall(fullStackCounts, api, id, name)
+      if not ok or not counts then
+        -- Avoid repeating an inconclusive scan in a partially filled chest.
+        -- This can only disable the shortcut. FU still tries each insertion.
+        skipProbe[id] = name
+        return false
+      end
+      info = {name=name, counts=counts}
+      checked[id] = info
+    end
+    return info.counts[slot] == other.count
+  end
+
+  -- Stack Only uses a snapshot to skip empty or incompatible slots.
+  -- Every possible match still gets a live read before insertion.
+  local function read(id, slot)
+    if not stack or inputs[id] then return api.containerItemAt(id, slot) end
+    local items = snapshots[id]
+    if not items then
+      items = api.containerItems(id)
+      if not items then return api.containerItemAt(id, slot) end
+      snapshots[id] = items
+    end
+    return items[slot + 1]
+  end
+  if stack then proxy.containerItemAt = read end
+  function proxy.containerPutItemsAt(id, item, slot)
+    if stack then
+      local snapshot = snapshots[id]
+      local seen = snapshot and snapshot[slot + 1]
+      if seen and seen.name and item.name and seen.name ~= item.name then return item end
+    end
+    -- Check a possible match against live data. Never remember failed
+    -- insertions, and never start a new stack if the target just emptied.
+    local other = api.containerItemAt(id, slot)
+    if stack and not other then
+      invalidate(id)
+      return item
+    end
+    if other and other.name and item.name then
+      if other.name ~= item.name then
+        invalidate(id)
+        return item
+      end
+      if full(id, slot, item, other) then return item end
+    end
+    invalidate(id)
+    return api.containerPutItemsAt(id, item, slot)
+  end
+  function proxy.containerTakeNumItemsAt(id, ...)
+    invalidate(id)
+    return api.containerTakeNumItemsAt(id, ...)
+  end
+  function proxy.containerAddItems(id, ...)
+    invalidate(id)
+    return api.containerAddItems(id, ...)
+  end
+
+  -- Cache only the answer of the original FU slot selector, including
+  -- inverted lists. Do not change the order in which the router visits slots.
+  local selected = {}
+  local function isSelected(slot)
+    if selected[slot] == nil then selected[slot] = valid(slot) end
+    return selected[slot]
+  end
+  return proxy, isSelected
+end
+
 function routeItems(dt)
 	if not self.init then return end
 	if transferUtil.disabled then return end
@@ -125,6 +266,9 @@ function routeItems(dt)
 
 	local outputSizeG = util.tableSize(transferUtil.vars.outContainers)
 	if outputSizeG == 0 then return end
+
+	-- Keep the optimized API local to this invocation.
+	local world, validOutputSlot = slotAccess()
 
 	for sourceContainer,sourcePos in pairs(transferUtil.vars.inContainers or {}) do
 		local outputSize = outputSizeG
